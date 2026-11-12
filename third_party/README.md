@@ -4,6 +4,26 @@ REA integrates existing tools through provider adapters. Upstream source remains
 unmodified and retains its own license; it is not copied into REA's domain or
 application code.
 
+## Sherlock standalone tool
+
+- Source: <https://github.com/sherlock-project/sherlock>
+- Submodule: `third_party/sherlock`
+- Package version: `0.16.2`
+- Pinned commit: `c588d7c8b476df9f9c84912a05d1430fb8cdcdae`
+- License: MIT, copyright 2019 Sherlock Project; see the submodule's `LICENSE`.
+- Setup and usage: [中文安装与使用说明](../docs/sherlock.zh-CN.md).
+
+Sherlock is an optional standalone Python CLI for finding public profiles by
+username. This checkout preserves its upstream source and license. Install it
+in a separate virtual environment; it is not part of REA's CLI/MCP providers or
+npm package. Normal REA installation and builds do not install or run Sherlock.
+
+Fetch the pinned source with:
+
+```sh
+git submodule update --init third_party/sherlock
+```
+
 ## jadx-headless-mcp
 
 - Source: <https://github.com/1013503897/jadx-headless-mcp>
