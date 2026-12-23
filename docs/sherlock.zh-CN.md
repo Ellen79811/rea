@@ -2,7 +2,7 @@
 
 Sherlock 用于根据用户名查找社交网站上的公开账号。本仓库通过 Git 子模块
 将官方源码保存在 `third_party/sherlock`，固定到提交
-`c588d7c8b476df9f9c84912a05d1430fb8cdcdae`，包版本为 `0.16.2`。
+`97c7350a360388f30a75506467831a562e27309c`，包版本为 `0.16.2`。
 源码保留上游 MIT 许可证。
 
 ## 获取源码
@@ -78,7 +78,8 @@ Git 子模块记录的是固定提交，不会自动跟随上游分支更新。�
 本工具使用独立虚拟环境运行。安装环境和查询输出均位于 `_reference/`，
 不会随 Git 提交；源码版本通过子模块记录保留。
 
-本次在 Linux / Python 3.12.14 下完成安装验证：`sherlock --version` 返回
-`Sherlock v0.16.2`，`--help` 正常，`pip check` 无依赖冲突，并成功加载已安装
-包中的 481 个站点记录（包含 GitHub）。Windows/macOS 命令未在本次环境实测；
-实际网站查询、命中准确性和 CSV/Excel 导出不在本次安装验证范围内。
+在 Linux / Python 3.12.16 下，使用现有虚拟环境对固定提交的源码进行离线验证。
+`python -m sherlock_project --version` 返回 `Sherlock v0.16.2`，
+`--help` 正常，`pip check` 无依赖冲突。站点清单通过 JSON Schema 校验，
+加载时关闭远程排除规则，读取到 583 个站点记录（包含 GitHub、Instagram 和 TikTok）。
+站点记录数只反映清单规模，实际可用性取决于网络和站点响应。

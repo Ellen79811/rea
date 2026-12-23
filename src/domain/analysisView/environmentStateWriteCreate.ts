@@ -1,6 +1,7 @@
 import { jsonTextCodeUnits } from "../jsonSerialization.js";
 import type { JsonValue } from "../jsonValue.js";
 import {
+  ownMember,
   collectionPathOf,
   isObject,
   isParam,
@@ -19,10 +20,14 @@ import {
 } from "./environmentStateWriteApply.js";
 import {
   createdToken,
+  heldObjects,
   isOpaqueToken,
+  nextMadeCount,
   restampedFields,
+  stampedBy,
 } from "./environmentStateWriteStamps.js";
 import {
+  anyLinkedSource,
   recordedPathValues,
   respondedIds,
   sameLinkedSource,
@@ -41,6 +46,7 @@ import {
   refuse,
   requestBodyPlan,
   retainFixed,
+  retainCreateExemplar,
   searchFrom,
   startOf,
   UNKNOWN,
@@ -52,6 +58,7 @@ import {
 import {
   createdInteger,
   explainCreate,
+  type CreateEvidence,
   insertCandidates,
   insertIndex,
   randomIdentities,
@@ -61,6 +68,9 @@ import {
 import {
   laterObservation,
   newEntityIn,
+  loadedLater,
+  unloadedPointers,
+  withRead,
   type Observed,
 } from "./environmentStateWriteObserve.js";
 import {
@@ -73,19 +83,23 @@ import {
 import {
   fittedClockFormat,
   noteFixedWidths,
-} from "./environmentStateWriteClockFormats.js";
-import { mergedCreatePlan } from "./environmentStateWriteCreateCalls.js";
+} from "../environment/environmentStateWriteClockFormats.js";
+import {
+  mergedCreatePlan,
+  noteAmpersands,
+  noteHeldAmpersands,
+} from "./environmentStateWriteCreateCalls.js";
 import {
   containsDelimited,
   generatedIntegerDigits,
   isUuid,
   likeGeneratedInteger,
   nextSequence,
+  startedSequence,
   sequenceNumber,
   spelledLike,
-} from "./environmentStateWriteValues.js";
+} from "../environment/environmentStateWriteValues.js";
 
-/** The id a response names alone: a scalar body, or an object's id field or single scalar member. */
 const respondedId = (
   body: JsonValue | undefined,
   idField: string,
@@ -97,10 +111,57 @@ const respondedId = (
   return members.length === 1 ? scalarText(members[0]) : undefined;
 };
 
-/**
- * The written entity a create's response or a later read shows. A linked create's read must name an
- * id its response returned, as the read that linked it did, envelopes included.
- */
+const withReadBack = (
+  context: EffectContext,
+  step: WriteStep,
+  target: {
+    readonly type: string;
+    readonly collection: string;
+    readonly idField: string;
+  },
+  own: Observed,
+): Observed => {
+  const later = laterObservation(searchFrom(context, step), {
+    type: target.type,
+    collection: target.collection,
+    idField: target.idField,
+    id: own.id,
+    held: () => false,
+    isWrite: context.isWrite,
+  });
+  if (later === undefined) return own;
+  const view = context.viewOf(later.ordinal);
+  if (
+    view?.shape === "item" &&
+    (view.fields.some(
+      (field) =>
+        Object.hasOwn(own.object, field) && !Object.hasOwn(later.object, field),
+    ) ||
+      Object.entries(later.object).some(
+        ([field, value]) =>
+          Object.hasOwn(own.object, field) &&
+          !loadedLater(own.object[field], value),
+      ))
+  )
+    return own;
+  const shape = view?.shape === "item" ? "item" : "list";
+  const object = withRead(own.object, later.object, shape);
+  if (same(object, own.object)) return own;
+  if (shape === "item") context.observed(later.ordinal);
+  const unloaded =
+    shape === "item" ? unloadedPointers(own.object, later.object) : [];
+  return {
+    ...own,
+    object,
+    read: {
+      ordinal: later.ordinal,
+      pointer: later.pointer,
+      shape,
+      ...(unloaded.length === 0 ? {} : { unloaded }),
+    },
+  };
+};
+
 const createdObservation = (
   context: EffectContext,
   step: WriteStep,
@@ -116,10 +177,9 @@ const createdObservation = (
   const own = context.io.withBody(step.record.ordinal, (body) =>
     newEntityIn(step.record.ordinal, body, target.idField, held),
   );
-  if (own !== undefined) return own;
+  if (own !== undefined) return withReadBack(context, step, target, own);
   const { id, ids } = context.io.withBody(step.record.ordinal, (body) => {
     const returned = target.linked ? respondedIds(body) : [];
-    // A response that names the created id alone ties the later read to that id.
     const named =
       respondedId(body, target.idField) ??
       (returned.length === 1 ? returned[0] : undefined);
@@ -133,7 +193,6 @@ const createdObservation = (
     held,
     isWrite: context.isWrite,
   });
-  // A read named by the id is tied already; otherwise a linked create's read must name a returned id.
   if (
     later === undefined ||
     (target.linked && id === undefined && !ids.includes(later.id))
@@ -146,7 +205,6 @@ const createdObservation = (
 const fieldsOf = (entities: readonly StateEntity[]): JsonObject[] =>
   entities.map((entity) => entity.fields);
 
-/** Whether a created field holds a generated token or integer that another field holds too, which no rule rebuilds. */
 const linkedGenerated = (
   field: string,
   entity: JsonObject,
@@ -155,14 +213,12 @@ const linkedGenerated = (
   createdToken(field, entity, type) === "linked" ||
   createdInteger(field, entity, type) === "linked";
 
-/** Whether a field's rule rebuilds it from `source`, as a template or a composition does. */
 const rebuiltFrom = (rule: FieldRule | undefined, source: string): boolean =>
   rule?.rule === "template"
     ? rule.from === source
     : rule?.rule === "composed" &&
       rule.parts.some((part) => "from" in part && part.from === source);
 
-/** Whether a unique integer's digits show in another string whose rule does not rebuild them from it, which seeding would leave behind. */
 const strandedInteger = (
   rules: readonly FieldRule[],
   entity: JsonObject,
@@ -170,7 +226,7 @@ const strandedInteger = (
   rules.some((rule) => {
     const digits =
       rule.rule === "unique"
-        ? generatedIntegerDigits(entity[rule.field])
+        ? generatedIntegerDigits(ownMember(entity, rule.field))
         : undefined;
     return (
       digits !== undefined &&
@@ -187,7 +243,6 @@ const strandedInteger = (
     );
   });
 
-/** Whether a created field no rule explains holds a generated value another field links to, or a unique integer another string strands, which serving cannot keep consistent. */
 const linkedUnexplained = (
   rules: readonly FieldRule[],
   entity: JsonObject,
@@ -201,7 +256,6 @@ const linkedUnexplained = (
   );
 };
 
-/** Widen a create plan by a later call, when that call explained on its own agrees with it; whether it did. */
 const refineCreate = (
   context: EffectContext,
   draft: WriteDraft,
@@ -216,27 +270,83 @@ const refineCreate = (
     linkedUnexplained(explained.rules, evidence.observed.object, held)
   )
     return false;
-  const merged = mergedCreatePlan(
-    { rules: draft.plan.rules, body: draft.plan.body! },
-    draft.observed!,
+  const later = laterOf(evidence, explained);
+  const widened =
+    mergedCreatePlan(
+      { rules: draft.plan.rules, body: draft.plan.body! },
+      draft.observed!,
+      later,
+      earlierOf(draft, evidence.collection),
+    ) ?? reexplained(draft, explained.rules, later, evidence.collection);
+  if (widened === undefined) return false;
+  retainFixed(
+    context.io,
+    widened.body.fixed.slice(draft.plan.body!.fixed.length),
+  );
+  draft.plan.rules = widened.rules;
+  draft.plan.body = widened.body;
+  draft.exemplarInput = undefined;
+  noteAmpersands(draft.ampersands, explained.rules, evidence.observed.object);
+  return true;
+};
+
+const sequenceKey = (field: string, collection?: string): string =>
+  JSON.stringify(["sequence", field, collection]);
+
+const earlierOf = (draft: WriteDraft, collection: string) => ({
+  kept: draft.kept,
+  clockOf: (field: string) => clockEvidence(draft, field),
+  startOf: (field: string) => draft.starts.get(field),
+  createCollections: draft.createCollections,
+  sentLargest: (field: string, scope: "collection" | "type") =>
+    draft.sentLargest.get(
+      sequenceKey(field, scope === "collection" ? collection : undefined),
+    ),
+  ampersands: draft.ampersands,
+});
+
+const laterOf = (
+  evidence: CreateCallEvidence,
+  explained: ReturnType<typeof explainCreate>,
+) => ({
+  entity: evidence.observed.object,
+  body: evidence.call.body,
+  rules: explained.rules,
+  contract: {
+    ...explained.body,
+    ...(evidence.envelope === undefined ? {} : { envelope: evidence.envelope }),
+  },
+});
+
+const reexplained = (
+  draft: WriteDraft,
+  learned: readonly FieldRule[],
+  later: ReturnType<typeof laterOf>,
+  collection: string,
+) => {
+  const input = draft.exemplarInput;
+  if (input === undefined) return undefined;
+  const hints = learned.filter(
+    (rule) =>
+      rule.rule === "composed" &&
+      !draft.plan.rules.some((held) => held.field === rule.field),
+  );
+  if (hints.length === 0) return undefined;
+  const again = explainCreate({ ...input, hints });
+  if (!hints.every((hint) => again.rules.includes(hint))) return undefined;
+  const envelope = draft.plan.body!.envelope;
+  return mergedCreatePlan(
     {
-      entity: evidence.observed.object,
-      body: evidence.call.body,
-      rules: explained.rules,
-      contract: {
-        ...explained.body,
-        ...(evidence.envelope === undefined
-          ? {}
-          : { envelope: evidence.envelope }),
+      rules: again.rules,
+      body: {
+        ...again.body,
+        ...(envelope === undefined ? {} : { envelope }),
       },
     },
-    { kept: draft.kept, clockOf: (field) => clockEvidence(draft, field) },
+    draft.observed!,
+    later,
+    earlierOf(draft, collection),
   );
-  if (merged === undefined) return false;
-  retainFixed(context, merged.body.fixed.slice(draft.plan.body!.fixed.length));
-  draft.plan.rules = merged.rules;
-  draft.plan.body = merged.body;
-  return true;
 };
 
 type CreateCallEvidence = {
@@ -246,7 +356,6 @@ type CreateCallEvidence = {
   readonly envelope: string | undefined;
 };
 
-/** Explain one recorded create on its own, against the entities its collection and type held before it. */
 const explainedCall = (
   context: EffectContext,
   draft: WriteDraft,
@@ -256,7 +365,7 @@ const explainedCall = (
   const type = draft.plan.target!;
   const members = fieldsOf(context.state.members(type, evidence.collection));
   const held = fieldsOf(context.state.ofType(type));
-  const explained = explainCreate({
+  const input: CreateEvidence = {
     entity: evidence.observed.object,
     call: evidence.call,
     idField: context.idField(type),
@@ -264,11 +373,10 @@ const explainedCall = (
     collection: members,
     type: held,
     named: (id) => context.state.named(id),
-  });
-  return { explained, members, held };
+  };
+  return { explained: explainCreate(input), members, held, input };
 };
 
-/** Build a create plan from its exemplar's observation. */
 const buildCreate = (
   context: EffectContext,
   draft: WriteDraft,
@@ -277,7 +385,7 @@ const buildCreate = (
 ): boolean => {
   const type = draft.plan.target!;
   const idField = context.idField(type);
-  const { explained, members, held } = explainedCall(
+  const { explained, members, held, input } = explainedCall(
     context,
     draft,
     step,
@@ -290,10 +398,9 @@ const buildCreate = (
   const clocks = explained.rules.flatMap((rule) =>
     rule.rule === "clock" ? [rule.field] : [],
   );
-  // Identity and clock orders first, then any other scalar field the collection may be sorted by.
   const scalars = Object.keys(members[0] ?? {}).filter((field) =>
     members.every((member) =>
-      ["string", "number"].includes(typeof member[field]),
+      ["string", "number"].includes(typeof ownMember(member, field)),
     ),
   );
   const generated = explained.rules.some(
@@ -312,7 +419,7 @@ const buildCreate = (
       created: evidence.observed.object,
     },
   );
-  retainFixed(context, explained.body.fixed);
+  retainFixed(context.io, explained.body.fixed);
   for (const member of keptOrders(evidence.call.body, evidence.observed.object))
     draft.kept.add(member);
   Object.assign(draft.plan, {
@@ -320,6 +427,9 @@ const buildCreate = (
     observation: {
       ordinal: evidence.observed.ordinal,
       pointer: evidence.observed.pointer,
+      ...(evidence.observed.read === undefined
+        ? {}
+        : { read: evidence.observed.read }),
     },
     response: context.io.withBody(step.record.ordinal, (body) =>
       responseShapeOf(
@@ -341,13 +451,26 @@ const buildCreate = (
     insert: draft.candidates[0]!,
   });
   draft.observed = evidence.observed.object;
+  draft.exemplarInput = retainCreateExemplar(
+    context.io,
+    input,
+    explained.rules,
+  );
+  noteHeldAmpersands(draft.ampersands, explained.rules, held);
+  noteAmpersands(draft.ampersands, explained.rules, evidence.observed.object);
   for (const entity of held) noteFixedWidths(draft.fixedWidth, entity);
+  const ruled = new Set(explained.rules.map((rule) => rule.field));
+  for (const [field, value] of Object.entries(evidence.observed.object)) {
+    const integer = sequenceNumber(value);
+    if (ruled.has(field) || integer === undefined) continue;
+    const next = nextInteger(held, field, value);
+    if (next === undefined || integer >= next) draft.starts.set(field, integer);
+  }
   return true;
 };
 
 type SequenceRule = Extract<FieldRule, { rule: "sequence" }>;
 
-/** The sequences a create's plan generates, each with the key serving counts it under. */
 const sequencesOf = (
   draft: WriteDraft,
   collection: string,
@@ -357,22 +480,35 @@ const sequencesOf = (
       ? [
           {
             rule,
-            key:
-              rule.scope === "collection"
-                ? `${rule.field} ${collection}`
-                : rule.field,
+            key: sequenceKey(
+              rule.field,
+              rule.scope === "collection" ? collection : undefined,
+            ),
           },
         ]
       : [],
   );
 
-/** Whether a later call's sequences hold what serving generates: one past the largest value their scope holds or started with and past the plan's last, spelled as the exemplar spells it. */
+interface LaterCreateEvidence extends Pick<
+  StateEntity,
+  "type" | "collection" | "fields"
+> {
+  readonly body: JsonObject;
+  readonly observed: JsonObject;
+  readonly startMs: number | undefined;
+}
+
 const followsSequences = (
   context: EffectContext,
   draft: WriteDraft,
-  created: Pick<StateEntity, "type" | "collection" | "fields">,
+  created: Omit<LaterCreateEvidence, "startMs">,
 ): boolean =>
   sequencesOf(draft, created.collection).every(({ rule, key }) => {
+    if (rule.sent === true && Object.hasOwn(created.body, rule.field))
+      return (
+        !Object.hasOwn(created.observed, rule.field) ||
+        same(ownMember(created.observed, rule.field), created.body[rule.field])
+      );
     const scope = [
       ...context.state.ofType(created.type),
       ...context.startedWith(created.type),
@@ -381,26 +517,53 @@ const followsSequences = (
         rule.scope === "type" || entity.collection === created.collection,
     );
     const next = nextSequence(
-      nextInteger(fieldsOf(scope), rule.field, draft.observed?.[rule.field]),
+      startedSequence(
+        nextInteger(
+          fieldsOf(scope),
+          rule.field,
+          ownMember(draft.observed, rule.field),
+        ),
+        rule.start,
+      ),
       draft.sequences.get(key),
     );
     return (
-      created.fields[rule.field] ===
-      spelledLike(draft.observed?.[rule.field] ?? "", next)
+      ownMember(created.fields, rule.field) ===
+      spelledLike(ownMember(draft.observed, rule.field) ?? "", next)
     );
   });
 
-/** Whether a later call's rules reproduce its observed fields and its omitted members agree with the learned defaults. */
 const agreesLater = (
   context: EffectContext,
   draft: WriteDraft,
-  created: Pick<StateEntity, "type" | "collection" | "fields">,
-  call: { readonly body: JsonObject; readonly observed: JsonObject },
+  created: LaterCreateEvidence,
 ): boolean =>
-  followsCreateRules(context, draft, { ...created, observed: call.observed }) &&
-  !contradictsDefault(draft.plan.rules, call, created.fields);
+  followsCreateRules(context, draft, created) &&
+  !contradictsDefault(draft.plan.rules, created, created.fields) &&
+  !unruledDiffers(draft.plan.rules, created.observed, {
+    written: created.fields,
+    volatile: context.volatileOf(created.type),
+  });
 
-/** Whether an echoed member the call left out was stored otherwise than its learned default. */
+const unruledDiffers = (
+  rules: readonly FieldRule[],
+  observed: JsonObject,
+  plan: {
+    readonly written: JsonObject;
+    readonly volatile: ReadonlySet<string>;
+  },
+): boolean => {
+  const { written, volatile } = plan;
+  const ruled = new Set(rules.map((rule) => rule.field));
+  return Object.keys(observed).some(
+    (field) =>
+      !ruled.has(field) &&
+      !volatile.has(field) &&
+      Object.hasOwn(written, field) &&
+      !same(observed[field], ownMember(written, field)),
+  );
+};
+
 const contradictsDefault = (
   rules: readonly FieldRule[],
   call: { readonly body: JsonObject; readonly observed: JsonObject },
@@ -411,25 +574,23 @@ const contradictsDefault = (
       rule.rule === "echo" &&
       !Object.hasOwn(call.body, rule.field) &&
       Object.hasOwn(call.observed, rule.field) &&
-      !same(call.observed[rule.field], written[rule.field]),
+      !same(call.observed[rule.field], ownMember(written, rule.field)),
   );
 
-/** Whether a later create preserves generation shapes and its derived fields reproduce the captured observation. */
 const followsCreateRules = (
   context: EffectContext,
   draft: WriteDraft,
-  created: Pick<StateEntity, "type" | "collection" | "fields"> & {
-    readonly observed: JsonObject;
-  },
+  created: LaterCreateEvidence,
 ): boolean =>
   draft.plan.rules.every((rule) => {
-    const value = created.fields[rule.field];
-    const exemplar = draft.observed?.[rule.field];
-    if (rule.rule === "composed" || rule.rule === "reference")
+    const value = ownMember(created.fields, rule.field);
+    const exemplar = ownMember(draft.observed, rule.field);
+    if (rule.rule === "composed" || rule.rule === "template")
+      return value === ownMember(created.observed, rule.field);
+    if (rule.rule === "reference")
       return (
         !Object.hasOwn(created.observed, rule.field) ||
-        value === created.observed[rule.field] ||
-        (rule.rule === "reference" && same(value, created.observed[rule.field]))
+        same(value, ownMember(created.observed, rule.field))
       );
     if (rule.rule === "clock")
       return (
@@ -448,20 +609,64 @@ const followsCreateRules = (
             : isOpaqueToken(value, exemplar)) &&
         !context.state
           .ofType(created.type)
-          .some((held) => held.fields[rule.field] === value)
+          .some((held) => ownMember(held.fields, rule.field) === value)
       );
     return (
       rule.rule !== "identity" || rule.generator !== "uuid" || isUuid(value)
     );
-  }) && followsSequences(context, draft, created);
+  }) &&
+  followsSequences(context, draft, created) &&
+  followsMadeObjects(context, draft, created);
 
-/** Widen the plan's clock formats to the trimmed spelling a later call showed, and its other clocks with them unless a value the plan saw shows them at a fixed width. */
+const madeKey = (field: string, member: string): string =>
+  JSON.stringify(["made", field, member]);
+
+const followsMadeObjects = (
+  context: EffectContext,
+  draft: WriteDraft,
+  created: Omit<LaterCreateEvidence, "body">,
+): boolean =>
+  draft.plan.rules.every((rule) => {
+    if (rule.rule !== "made-object") return true;
+    const made = ownMember(created.observed, rule.field);
+    const exemplar = ownMember(draft.observed, rule.field);
+    if (!isObject(made) || !isObject(exemplar)) return false;
+    const id = scalarText(
+      ownMember(created.fields, context.idField(created.type)),
+    );
+    const held = heldObjects(
+      [
+        ...context.state.ofType(created.type),
+        ...context.startedWith(created.type),
+      ].map((entity) => entity.fields),
+      rule.field,
+    );
+    return [...new Set([...Object.keys(exemplar), ...Object.keys(made)])].every(
+      (member) => {
+        const value = ownMember(made, member);
+        if (rule.clocks.includes(member))
+          return stampedBy(value, rule.format, created.startMs);
+        if (rule.own.includes(member)) return scalarText(value) === id;
+        const count = rule.counts.find((entry) => entry.member === member);
+        if (count === undefined)
+          return same(value, ownMember(exemplar, member));
+        return (
+          sequenceNumber(value) ===
+          nextSequence(
+            nextMadeCount(held, count, ownMember(exemplar, member)),
+            draft.sequences.get(madeKey(rule.field, member)),
+          )
+        );
+      },
+    );
+  });
+
 const fitClocks = (draft: WriteDraft, fields: JsonObject): void => {
   const fitted = draft.plan.rules.map((rule) => {
     if (rule.rule !== "clock") return rule;
     const format = fittedClockFormat(
       rule.format,
-      fields[rule.field],
+      ownMember(fields, rule.field),
       clockEvidence(draft, rule.field),
     );
     return format === undefined || format === rule.format
@@ -477,21 +682,50 @@ const fitClocks = (draft: WriteDraft, fields: JsonObject): void => {
   noteFixedWidths(draft.fixedWidth, fields);
 };
 
-/** Record the values a create's sequences took, which the next call follows. */
 const takeSequences = (
   draft: WriteDraft,
   created: Pick<StateEntity, "collection" | "fields">,
 ): void => {
-  for (const { rule, key } of sequencesOf(draft, created.collection)) {
-    const value = sequenceNumber(
-      created.fields[rule.field],
-      draft.observed?.[rule.field],
+  const take = (key: string, value: number | undefined) => {
+    if (value === undefined) return;
+    const taken = draft.sequences.get(key);
+    draft.sequences.set(
+      key,
+      taken === undefined ? value : Math.max(taken, value),
     );
-    if (value !== undefined) draft.sequences.set(key, value);
+  };
+  for (const { rule, key } of sequencesOf(draft, created.collection))
+    take(
+      key,
+      sequenceNumber(
+        ownMember(created.fields, rule.field),
+        ownMember(draft.observed, rule.field),
+      ),
+    );
+  for (const rule of draft.plan.rules) {
+    if (rule.rule !== "made-object") continue;
+    const made = ownMember(created.fields, rule.field);
+    for (const { member } of rule.counts) {
+      take(
+        madeKey(rule.field, member),
+        isObject(made) ? sequenceNumber(ownMember(made, member)) : undefined,
+      );
+    }
+  }
+  for (const rule of draft.plan.rules) {
+    if (rule.rule !== "echo") continue;
+    const value = sequenceNumber(ownMember(created.fields, rule.field));
+    for (const key of [
+      sequenceKey(rule.field),
+      sequenceKey(rule.field, created.collection),
+    ]) {
+      const held = draft.sentLargest.get(key);
+      if (value !== undefined && (held === undefined || value > held))
+        draft.sentLargest.set(key, value);
+    }
   }
 };
 
-/** Segments of a recorded path as a create call supplies them: template literals, and each parameter's recorded spelling. */
 const recordedSegments = (
   template: string,
   path: string,
@@ -513,7 +747,27 @@ const recordedSegments = (
   return segments;
 };
 
-/** Collections a create may join, in serving's order: held ones, then emptied ones as first known, then checked list lines. */
+export const visitCheckedCollections = (
+  records: EffectContext["records"],
+  viewOf: EffectContext["viewOf"],
+  type: string,
+  visit: (collection: string, tool: string) => void,
+): void => {
+  const checked = new Map<readonly number[], Set<number>>();
+  for (const record of records) {
+    const view = viewOf(record.ordinal);
+    if (view?.shape !== "list" || view.type !== type) continue;
+    const ordinals = view.checked_record_ordinals;
+    let members = checked.get(ordinals);
+    if (members === undefined) {
+      members = new Set(ordinals);
+      checked.set(ordinals, members);
+    }
+    if (members.has(record.ordinal))
+      visit(collectionPathOf(record, false), view.tool);
+  }
+};
+
 const createCandidates = (context: EffectContext, type: string): string[] => {
   const candidates: string[] = [];
   const seen = new Set<string>();
@@ -525,19 +779,13 @@ const createCandidates = (context: EffectContext, type: string): string[] => {
   for (const entity of context.state.ofType(type)) add(entity.collection);
   for (const collection of context.state.knownCollections(type))
     add(collection);
-  for (const record of context.records) {
-    const view = context.viewOf(record.ordinal);
-    if (
-      view?.shape === "list" &&
-      view.type === type &&
-      view.checked_record_ordinals.includes(record.ordinal)
-    )
-      add(collectionPathOf(record, false));
-  }
+  if (context.checkedCollections === undefined)
+    visitCheckedCollections(context.records, context.viewOf, type, add);
+  else
+    for (const collection of context.checkedCollections(type)) add(collection);
   return candidates;
 };
 
-/** The collection serving would write this recorded create into, when the path instantiates the tool. */
 const servedCollection = (
   context: EffectContext,
   step: WriteStep,
@@ -549,21 +797,22 @@ const servedCollection = (
     : selectedCollection(segments, createCandidates(context, type));
 };
 
-/** Whether a linked create's call sends the source path values its exemplar did, the only ones its link holds for. */
 const fromLinkedSource = (
   context: EffectContext,
   draft: WriteDraft,
   step: WriteStep,
-): boolean =>
-  sameLinkedSource(
+): boolean => {
+  if (anyLinkedSource(draft.plan, step.tool.path_template)) return true;
+  const ordinal = draft.plan.exemplar_ordinal;
+  const index =
+    ordinal === null ? undefined : context.chronology.positions.get(ordinal);
+  return sameLinkedSource(
     step.tool.path_template,
-    context.records.find(
-      (record) => record.ordinal === draft.plan.exemplar_ordinal,
-    )?.path,
+    index === undefined ? undefined : context.records[index]!.path,
     recordedPathValues(step.tool.path_template, step.record.path),
   );
+};
 
-/** Add a created entity to the state at the plan's insert position, or last before the plan has one. */
 const insertCreated = (
   context: EffectContext,
   draft: WriteDraft,
@@ -582,7 +831,6 @@ const insertCreated = (
   return entityTarget(entity.type, entity.collection, entity.id);
 };
 
-/** Apply a recorded create, with the values it recorded for generated fields; an unexplained create adds what it recorded. */
 export const applyCreate = (
   context: EffectContext,
   draft: WriteDraft,
@@ -591,10 +839,8 @@ export const applyCreate = (
   const type = draft.plan.target!;
   const idField = context.idField(type);
   const spelled = normalizedPath(step.record.path);
-  // Serving writes a create into the collection it chooses for the path, and a tied plan refuses any other, so a create there is not counted.
   const collection =
     draft.linked ?? servedCollection(context, step, type) ?? spelled;
-  // A linked plan's collection holds only for its exemplar's source path, so serving refuses any other.
   if (
     built(draft) &&
     ((draft.plan.collection !== null && draft.plan.collection !== collection) ||
@@ -638,7 +884,6 @@ export const applyCreate = (
     return recorded();
   }
   const call = { ...callOf(step, body), body };
-  // The exemplar defines the plan's sequences; each later call must follow them.
   const later = built(draft);
   if (
     later &&
@@ -666,7 +911,6 @@ export const applyCreate = (
     })
   )
     return recorded();
-  // Rules learn from the recorded path; serving fills path fields from the collection it selects.
   const created = {
     ...call,
     pathValues:
@@ -680,13 +924,12 @@ export const applyCreate = (
       (rule) =>
         recordedGeneratedValue(
           rule,
-          draft.observed![rule.field],
-          observed.object[rule.field] ?? null,
+          ownMember(draft.observed!, rule.field),
+          ownMember(observed.object, rule.field) ?? null,
         ),
       referencedIn(context),
+      idField,
     );
-  // A later call that agrees with the plan widens it, as a later update does: to members it alone sent or left out, an
-  // array it showed sorted, or a clock spelling. One that disagrees leaves the plan as it was.
   if (later)
     refineCreate(context, draft, step, {
       observed,
@@ -695,25 +938,28 @@ export const applyCreate = (
       envelope: request?.envelope,
     });
   const fields = fieldsOfCall();
-  const id = fields.ok ? scalarText(fields.value[idField]) : undefined;
+  const id = fields.ok
+    ? scalarText(ownMember(fields.value, idField))
+    : undefined;
   if (
     !fields.ok ||
     id === undefined ||
     context.state.entity(type, collection, id) !== undefined ||
     (later &&
-      !agreesLater(
-        context,
-        draft,
-        { type, collection, fields: fields.value },
-        { body: call.body, observed: observed.object },
-      ))
+      !agreesLater(context, draft, {
+        type,
+        collection,
+        fields: fields.value,
+        body: call.body,
+        observed: observed.object,
+        startMs: startOf(context, step),
+      }))
   ) {
     refuse(draft, step, "unexplained-change");
     return recorded();
   }
   takeSequences(draft, { collection, fields: fields.value });
   fitClocks(draft, fields.value);
-  // The call's own values follow the forms serving generates; the state holds a nested clock as the read-back restamped it, as an update's.
   const stored = restampedFields(
     searchFrom(context, step),
     itemReads(context, { type, idField, collection, id }),
@@ -721,6 +967,8 @@ export const applyCreate = (
     draft.plan.rules,
   );
   const inserted = insertCreated(context, draft, entity(stored, id));
+  context.io.retain(collection.length * 2 + 16);
+  draft.createCollections.push(collection);
   return {
     kind: "applied",
     targets: [inserted, collectionTarget(type, collection)],

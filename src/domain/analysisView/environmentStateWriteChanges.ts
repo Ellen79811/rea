@@ -1,5 +1,6 @@
 import type { JsonValue } from "../jsonValue.js";
 import {
+  ownMember,
   isObject,
   same,
   type JsonObject,
@@ -10,7 +11,8 @@ import {
   integerOf,
   readClock,
   sortedStrings,
-} from "./environmentStateWriteValues.js";
+  type Ampersand,
+} from "../environment/environmentStateWriteValues.js";
 import { freshUuid, renewedRule } from "./environmentStateWriteGenerated.js";
 import { composedChange } from "./environmentStateWriteComposed.js";
 import { referenceRule } from "./environmentStateWriteReferences.js";
@@ -20,45 +22,64 @@ import {
   isClockNear,
   nestedClockRule,
   stampRule,
+  type ChangeEvidence,
 } from "./environmentStateWriteStamps.js";
 
-/** What explaining an update reads: the entity before and after, the call and its method. */
-export interface UpdateEvidence {
-  readonly before: JsonObject;
-  readonly after: JsonObject;
+export interface SlugSource {
+  readonly from: string;
+  readonly ampersand?: Ampersand;
+}
+
+export interface SlugIndex {
+  readonly unique: Map<string, SlugSource>;
+  readonly ambiguous: Map<string, Set<string>>;
+}
+
+type InferredRule = FieldRule | "ambiguous-slug";
+
+export const slugRule = (field: string, source: SlugSource): FieldRule => ({
+  field,
+  rule: "slug",
+  from: source.from,
+  ...(source.ampersand === undefined ? {} : { ampersand: source.ampersand }),
+});
+
+const updateSlugRule = (
+  field: string,
+  value: JsonValue | undefined,
+  slugs: SlugIndex,
+): InferredRule | undefined => {
+  if (typeof value !== "string") return undefined;
+  if (slugs.ambiguous.has(value)) return "ambiguous-slug";
+  const source = slugs.unique.get(value);
+  return source === undefined ? undefined : slugRule(field, source);
+};
+
+export interface UpdateEvidence extends ChangeEvidence {
   readonly call: WriteCall & { readonly body: JsonObject };
   readonly method: string;
   readonly idField: string;
   readonly id: string;
   readonly startMs: number | undefined;
-  /** Fields covered by a later read view. Missing fields outside that coverage remain unknown. */
   readonly readFields?: readonly string[];
-  /** The type's other entities, none of which may hold a value the update generated. */
-  readonly others: readonly JsonObject[];
-  /** The fields of the observing read's view when that view showed the entity before, so one the entity lacked was added. */
   readonly shown?: readonly string[];
-  /** An item action, whose unsent changes take the values it showed. */
   readonly action?: boolean;
-  /** The entities of any type the state holds under an id, which an object the update rewrote may repeat. */
   readonly named?: ((id: string) => readonly StateEntity[]) | undefined;
-  /** The references earlier calls showed, which a call naming the entity a field already repeats keeps. */
   readonly references?: readonly Extract<FieldRule, { rule: "reference" }>[];
 }
 
-/** The rule a field the update changed without sending follows, if any; `slugs` maps each echoed member's slug to the first such member. */
 export const changeRule = (
   evidence: UpdateEvidence,
   field: string,
-  slugs: ReadonlyMap<string, string>,
-): FieldRule | undefined => {
-  const before = evidence.before[field];
-  const after = evidence.after[field]!;
+  slugs: SlugIndex,
+): InferredRule | undefined => {
+  const before = ownMember(evidence.before, field);
+  const after = ownMember(evidence.after, field)!;
   if (readClock(after) !== undefined && isClockNear(after, evidence.startMs))
     return { field, rule: "clock", format: readClock(after)!.format };
   if (freshUuid(evidence, field)) return { field, rule: "unique" };
-  // A renamed slug is spelled like a token, so the slug comes first.
-  const member = typeof after === "string" ? slugs.get(after) : undefined;
-  if (member !== undefined) return { field, rule: "slug", from: member };
+  const slug = updateSlugRule(field, after, slugs);
+  if (slug !== undefined) return slug;
   if (freshToken(evidence, field)) return { field, rule: "unique" };
   const nested = nestedClockRule(field, { before, after }, evidence);
   if (nested !== undefined) return nested;
@@ -67,7 +88,6 @@ export const changeRule = (
       ? undefined
       : referenceRule(field, after, evidence.call.body, evidence.named);
   if (reference !== undefined) return reference;
-  // Child rows only: a single UUID that changed is a reference or a generated value, judged above.
   const renewed =
     Array.isArray(before) || isObject(before)
       ? renewedRule(field, { before, after }, evidence.others)
@@ -87,12 +107,11 @@ export const changeRule = (
   );
 };
 
-/** An item action sets a scalar it names; a changed object, list or instant is another write's doing or a regenerated value. */
 const actionRule = (
   evidence: UpdateEvidence,
   field: string,
 ): FieldRule | undefined => {
-  const after = evidence.after[field]!;
+  const after = ownMember(evidence.after, field)!;
   return evidence.action === true &&
     (after === null || typeof after !== "object") &&
     readClock(after) === undefined
@@ -100,7 +119,6 @@ const actionRule = (
     : undefined;
 };
 
-/** Whether a clock stored in whole seconds names the second a call started in, where a fresh stamp would read the same. */
 const inCallSecond = (
   value: JsonValue | undefined,
   startMs: number | undefined,
@@ -115,20 +133,17 @@ const inCallSecond = (
   );
 };
 
-/** A sent clock the call left as it was, stored in whole seconds and naming the second the call ran in: the application stamps it anew, and the client sent back the one it read. */
 export const heldClock = (
   evidence: UpdateEvidence,
   member: string,
   sent: JsonValue,
 ): boolean =>
   inCallSecond(sent, evidence.startMs) &&
-  same(evidence.before[member], sent) &&
-  same(evidence.after[member], sent);
+  same(ownMember(evidence.before, member), sent) &&
+  same(ownMember(evidence.after, member), sent);
 
-/** A field naming when its entity was made (`createdAt`, `row_created_timestamp`), which no update stamps. */
 const CREATION_CLOCK = /creat(?:ed|ion)/iu;
 
-/** Unsent clocks an update left as they were in the second it ran, other than creation clocks: a fresh stamp would read the same, so the call cannot show whether it stamps them. */
 export const sameSecondClocks = (evidence: UpdateEvidence): string[] =>
   Object.keys(evidence.after).filter(
     (field) =>
@@ -139,24 +154,47 @@ export const sameSecondClocks = (evidence: UpdateEvidence): string[] =>
       inCallSecond(evidence.after[field], evidence.startMs),
   );
 
-/** How an update stored a sent member: stamped anew as the one held clock it sent back other than a creation clock, echoed, renewed as a fresh UUID, or as a constant. */
+const restampedClock = (
+  evidence: UpdateEvidence,
+  member: string,
+  sent: JsonValue,
+): boolean =>
+  !CREATION_CLOCK.test(member) &&
+  readClock(sent) !== undefined &&
+  same(ownMember(evidence.before, member), sent) &&
+  readClock(ownMember(evidence.after, member)) !== undefined &&
+  isClockNear(ownMember(evidence.after, member)!, evidence.startMs);
+
 export const sentRule = (
   evidence: UpdateEvidence,
   member: string,
   held: readonly string[],
-): FieldRule => {
-  const sent = evidence.call.body[member]!;
+  slugs: SlugIndex,
+): InferredRule => {
+  const sent = ownMember(evidence.call.body, member)!;
   if (held.length === 1 && held[0] === member && !CREATION_CLOCK.test(member))
     return {
       field: member,
       rule: "held-clock",
       format: readClock(sent)!.format,
     };
-  if (same(evidence.after[member], sent))
+  if (same(ownMember(evidence.after, member), sent))
     return { field: member, rule: "echo" };
-  if (same(evidence.after[member], sortedStrings(sent)))
+  if (same(ownMember(evidence.after, member), sortedStrings(sent)))
     return { field: member, rule: "echo", sorted: true };
+  if (restampedClock(evidence, member, sent))
+    return {
+      field: member,
+      rule: "clock",
+      format: readClock(ownMember(evidence.after, member))!.format,
+    };
+  const slug = updateSlugRule(member, ownMember(evidence.after, member), slugs);
+  if (slug !== undefined) return slug;
   return freshUuid(evidence, member)
     ? { field: member, rule: "unique" }
-    : { field: member, rule: "constant", value: evidence.after[member]! };
+    : {
+        field: member,
+        rule: "constant",
+        value: ownMember(evidence.after, member)!,
+      };
 };

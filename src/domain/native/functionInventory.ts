@@ -1,20 +1,28 @@
 import { functionStructuralCandidate } from "./functionStructuralCandidate.js";
 import { z } from "zod";
+import type { AnalysisErrorOwnPresentation } from "../analysisErrorBase.js";
 import type { Evidence } from "../evidence.js";
 import { EvidenceIntegrityError } from "../evidenceErrors.js";
 import { readEvidencePayload } from "../evidenceValidation.js";
 import { digestCanonicalValue } from "../canonicalDigest.js";
+import { functionDossierSchema } from "../native/functionDossier.js";
 import {
+  availableFunctionBodySchema,
   functionBodySchema,
   functionBodyEntryAgrees,
-  functionDossierSchema,
-} from "../hopperValues.js";
+} from "../native/functionBody.js";
+import { unavailableNativeFactSchema } from "./nativeFactAvailability.js";
 import { nativeSymbolOrigin } from "./nativeSymbol.js";
+import type { addressedValueSchema } from "./nativeInventory.js";
 import {
-  addressedValueSchema,
-  nativeInventoryRowsSchemas,
-} from "./nativeInventory.js";
-import { nativeAddressInputSchema } from "./nativeAddress.js";
+  listNamesFact,
+  listProceduresFact,
+  type NativeOperationFactContract,
+} from "./nativeOperationFacts.js";
+import {
+  nativeAddressCoordinateInputSchema,
+  nativeAddressInputSchema,
+} from "./nativeAddress.js";
 import { nativeByteReadSchema } from "./nativeByteRead.js";
 import { procedureInfoSchema } from "./procedureInfo.js";
 import type { NativeFunctionMatchMember } from "./functionMatching.js";
@@ -23,14 +31,10 @@ import {
   type NativeMatchingCheckpoint,
 } from "./functionByteCoverage.js";
 
-const matchingRowsSchema = nativeInventoryRowsSchemas.names.element
-  .extend({ address: nativeAddressInputSchema })
-  .array();
-const availableBodySchema = functionBodySchema.options[1];
 const matchingBodySchema = z.discriminatedUnion("available", [
-  functionBodySchema.options[0],
-  availableBodySchema.safeExtend({
-    ranges: availableBodySchema.shape.ranges.element
+  unavailableNativeFactSchema,
+  availableFunctionBodySchema.safeExtend({
+    ranges: availableFunctionBodySchema.shape.ranges.element
       .extend({
         start: nativeAddressInputSchema,
         end: nativeAddressInputSchema,
@@ -66,6 +70,21 @@ const sourcePayload = <Output>(
 
 type Body = z.infer<typeof functionBodySchema>;
 type AddressedValue = z.infer<typeof addressedValueSchema>;
+
+const rowAddressesSchema = z.array(
+  z.object({ address: nativeAddressInputSchema }),
+);
+const matchingRows = (
+  contract: NativeOperationFactContract<string, AddressedValue[]>,
+  input: unknown,
+): AddressedValue[] => {
+  const rows = sourcePayload(contract.schema, input);
+  const addresses = sourcePayload(rowAddressesSchema, rows);
+  return rows.map((row, index) => ({
+    ...row,
+    address: addresses[index]!.address,
+  }));
+};
 
 export interface MatchingFunction {
   readonly member: NativeFunctionMatchMember;
@@ -133,7 +152,6 @@ const addBody = (
       detail.dossier = observation.evidence_id;
       detail.candidate = candidate;
     } else {
-      // Request identity and dossier selection are independent of body agreement.
       if (detail.dossier !== observation.evidence_id) detail.dossier = null;
       if (detail.candidate !== candidate) detail.candidate = null;
     }
@@ -157,42 +175,96 @@ const addNames = async (
   symbols: Facts["symbols"],
   checkpoint: NativeMatchingCheckpoint,
 ): Promise<void> => {
-  for (const symbol of sourcePayload(
-    matchingRowsSchema,
+  for (const symbol of matchingRows(
+    listNamesFact,
     observation.normalized_result,
   )) {
     await checkpoint(128 + symbol.value.length * 2);
     addSymbol(symbol, observation.evidence_id, symbols);
   }
 };
+class ReadByteCoordinateUnverifiedError extends EvidenceIntegrityError {
+  constructor(
+    readonly selection: {
+      readonly reason:
+        | "address_space_unverified"
+        | "requested_address_unverified";
+      readonly side: "left" | "right";
+      readonly evidence_id: string;
+      readonly requested_address: string;
+      readonly reported_address: string;
+    },
+  ) {
+    super(
+      selection.reason === "address_space_unverified"
+        ? "REA cannot verify the address space of the selected read_bytes Evidence."
+        : "REA cannot verify the requested address of the selected read_bytes Evidence.",
+    );
+  }
+
+  override ownPresentation(): AnalysisErrorOwnPresentation {
+    return {
+      code: "evidence_integrity_mismatch",
+      category: "integrity_mismatch",
+      message: this.message,
+      retry: "change_first",
+      remediation:
+        "Verify the address-space mapping and intended offset for this target and provider. Replace this observation with a read whose requested and reported coordinates agree, or omit it if you can compare without its bytes.",
+      details: this.selection,
+    };
+  }
+}
+
 const addBytes = async (
   observation: Evidence,
   bytes: FunctionByteCoverage,
+  side: "left" | "right",
 ): Promise<void> => {
   const parsed = sourcePayload(
     nativeByteReadSchema,
     observation.normalized_result,
   );
-  const requestAddress =
-    typeof observation.parameters.address === "string"
-      ? sourcePayload(nativeAddressInputSchema, observation.parameters.address)
-      : undefined;
-  const read = {
-    ...parsed,
-    address:
-      requestAddress !== undefined || parsed.returned_bytes > 0
-        ? sourcePayload(nativeAddressInputSchema, parsed.address)
-        : parsed.address,
-  };
-  if (
-    (requestAddress !== undefined && requestAddress !== read.address) ||
-    (typeof observation.parameters.length === "number" &&
-      observation.parameters.length !== read.requested_bytes)
-  )
+  const { address, length } = observation.parameters;
+  if (typeof length === "number" && length !== parsed.requested_bytes)
     throw new EvidenceIntegrityError(
       "Read-byte coordinates contradict the selected request",
     );
-  await bytes.add(read, observation.evidence_id);
+  if (typeof address !== "string" && parsed.returned_bytes === 0) return;
+  const reported = sourcePayload(
+    nativeAddressCoordinateInputSchema,
+    parsed.address,
+  );
+  if (typeof address === "string") {
+    const selection = {
+      side,
+      evidence_id: observation.evidence_id,
+      requested_address: address,
+      reported_address: parsed.address,
+    };
+    const requestedCoordinate =
+      nativeAddressCoordinateInputSchema.safeParse(address);
+    if (!requestedCoordinate.success)
+      throw new ReadByteCoordinateUnverifiedError({
+        ...selection,
+        reason: "requested_address_unverified",
+      });
+    const requested = requestedCoordinate.data;
+    if (
+      requested.offset !== reported.offset ||
+      (requested.space !== null &&
+        reported.space !== null &&
+        requested.space !== reported.space)
+    )
+      throw new EvidenceIntegrityError(
+        "Read-byte coordinates contradict the selected request",
+      );
+    if (requested.space !== reported.space)
+      throw new ReadByteCoordinateUnverifiedError({
+        ...selection,
+        reason: "address_space_unverified",
+      });
+  }
+  await bytes.add(reported, parsed, observation.evidence_id);
 };
 const reportedSymbol = (
   row: AddressedValue,
@@ -233,13 +305,10 @@ const functionFact = async (
   const address = row.address,
     detail = facts.details.get(address),
     symbols = facts.symbols.get(address);
-  // Bound expansion before creating per-occurrence sets, arrays and subsequent
-  // schema/Evidence serialization copies. Same-address aliases repeat these links.
   for (const link of detail?.links ?? [])
     await checkpoint(256 + 8 * link.length);
   for (const link of symbols?.links ?? [])
     await checkpoint(256 + 8 * link.length);
-  await checkpoint(256 + 8 * inventory.evidence_id.length);
   const links = new Set([inventory.evidence_id]);
   for (const link of detail?.links ?? []) links.add(link);
   for (const link of symbols?.links ?? []) links.add(link);
@@ -290,13 +359,28 @@ const functionFact = async (
   };
 };
 
+const textLength = (value: unknown): number =>
+  typeof value === "string" ? value.length : 0;
+const rowBytes = (row: unknown): number =>
+  typeof row === "object" && row !== null
+    ? 2048 +
+      4 *
+        (textLength((row as { address?: unknown }).address) +
+          textLength((row as { value?: unknown }).value))
+    : 2048;
+
 /** Consume application-admitted normalized facts; never infer body extents from neighbor entries. */
 export const readFunctionInventory = async (
   inventory: Evidence,
   observations: readonly Evidence[],
+  side: "left" | "right",
   checkpoint: NativeMatchingCheckpoint,
 ): Promise<MatchingFunction[]> => {
-  const rows = sourcePayload(matchingRowsSchema, inventory.normalized_result);
+  const source = inventory.normalized_result;
+  if (Array.isArray(source))
+    for (const row of source as unknown[]) await checkpoint(rowBytes(row));
+  await checkpoint(256 + 8 * inventory.evidence_id.length);
+  const rows = matchingRows(listProceduresFact, source);
   const facts: Facts = {
     details: new Map(),
     symbols: new Map(),
@@ -309,7 +393,7 @@ export const readFunctionInventory = async (
         await addNames(observation, facts.symbols, checkpoint);
         break;
       case "read_bytes":
-        await addBytes(observation, facts.bytes);
+        await addBytes(observation, facts.bytes, side);
         break;
       case "procedure_info":
       case "analyze_function":
@@ -320,7 +404,7 @@ export const readFunctionInventory = async (
   const functions: MatchingFunction[] = [];
   for (let sourceIndex = 0; sourceIndex < rows.length; sourceIndex++) {
     const row = rows[sourceIndex]!;
-    await checkpoint(1024 + 4 * (row.address.length + row.value.length));
+    await checkpoint();
     functions.push(
       await functionFact({ inventory, row, sourceIndex }, facts, checkpoint),
     );

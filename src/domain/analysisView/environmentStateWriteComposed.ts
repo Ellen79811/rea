@@ -1,5 +1,11 @@
+import { appendToMapList } from "../appendToMapList.js";
 import type { JsonValue } from "../jsonValue.js";
-import { same, scalarText, type JsonObject } from "./environmentStateRules.js";
+import {
+  ownMember,
+  same,
+  scalarText,
+  type JsonObject,
+} from "./environmentStateRules.js";
 import { COPY_MIN_LENGTH } from "./environmentStateWriteCopies.js";
 import { GENERATED } from "./environmentStateWriteGenerated.js";
 import type { ComposedPart, FieldRule } from "./environmentStateWriteRules.js";
@@ -8,22 +14,21 @@ import {
   joinsBefore,
   readClock,
   slugOf,
+  slugSpellings,
   zoneMinutesForFormat,
-} from "./environmentStateWriteValues.js";
+} from "../environment/environmentStateWriteValues.js";
 import {
   CLOCK_PATTERNS,
   clockDigits,
-} from "./environmentStateWriteClockFormats.js";
+} from "../environment/environmentStateWriteClockFormats.js";
 
 type SourcePart = Exclude<ComposedPart, { readonly text: string }>;
 
-/** Text a field's value offers a composed string, and the part that spells it. */
 interface Candidate {
   readonly token: string;
   readonly part: SourcePart;
 }
 
-/** Rules whose field holds a value the call or serving decides, which a created composed string may show. */
 const SOURCES: ReadonlySet<FieldRule["rule"]> = new Set([
   ...GENERATED,
   "echo",
@@ -33,19 +38,17 @@ const SOURCES: ReadonlySet<FieldRule["rule"]> = new Set([
   "clock",
 ]);
 
-/** The text a part spells from written fields; undefined when its field holds nothing it can spell. */
 export const composedPartText = (
   part: ComposedPart,
   fields: JsonObject,
 ): string | undefined => {
   if ("text" in part) return part.text;
-  const value = fields[part.from];
+  const value = ownMember(fields, part.from);
   if (part.as === "clock") return clockDigits(value, part.pattern);
   if (part.as === "value") return scalarText(value);
-  return typeof value === "string" ? slugOf(value) : undefined;
+  return typeof value === "string" ? slugOf(value, part.ampersand) : undefined;
 };
 
-/** A composed string spelled from written fields, or undefined when a part has nothing to spell. */
 export const composedValue = (
   parts: readonly ComposedPart[],
   fields: JsonObject,
@@ -59,7 +62,6 @@ export const composedValue = (
   return text;
 };
 
-/** The texts a field's value offers: itself and its slug when long enough to show it, and a clock's calendar digits. */
 const candidatesOf = (
   field: string,
   value: JsonValue | undefined,
@@ -69,11 +71,17 @@ const candidatesOf = (
   const text = scalarText(value);
   if (text !== undefined && text.length >= shortest)
     candidates.push({ token: text, part: { from: field, as: "value" } });
-  if (typeof value === "string") {
-    const slug = slugOf(value);
-    if (slug !== value && slug.length >= COPY_MIN_LENGTH)
-      candidates.push({ token: slug, part: { from: field, as: "slug" } });
-  }
+  if (typeof value === "string")
+    for (const { slug, ampersand } of slugSpellings(value))
+      if (slug !== value && slug.length >= COPY_MIN_LENGTH)
+        candidates.push({
+          token: slug,
+          part: {
+            from: field,
+            as: "slug",
+            ...(ampersand === undefined ? {} : { ampersand }),
+          },
+        });
   if (readClock(value) !== undefined)
     for (const pattern of CLOCK_PATTERNS) {
       const digits = clockDigits(value, pattern);
@@ -86,7 +94,6 @@ const candidatesOf = (
   return candidates;
 };
 
-/** Candidates by their text, and the lengths those texts take, longest first: looked up per position rather than searched. */
 interface CandidateIndex {
   readonly byToken: ReadonlyMap<string, readonly Candidate[]>;
   readonly lengths: readonly number[];
@@ -95,15 +102,12 @@ interface CandidateIndex {
 const indexed = (candidates: readonly Candidate[]): CandidateIndex => {
   const byToken = new Map<string, Candidate[]>();
   for (const candidate of candidates) {
-    const same = byToken.get(candidate.token);
-    if (same === undefined) byToken.set(candidate.token, [candidate]);
-    else same.push(candidate);
+    appendToMapList(byToken, candidate.token, candidate);
   }
   const lengths = [...new Set(candidates.map(({ token }) => token.length))];
   return { byToken, lengths: lengths.sort((left, right) => right - left) };
 };
 
-/** The longest candidates whose text starts at a position and ends at a delimiter. */
 const matchesAt = (
   text: string,
   at: number,
@@ -118,36 +122,57 @@ const matchesAt = (
   return [];
 };
 
-/**
- * Literal text around the longest delimited candidate at each position, left to right; undefined when none shows, or
- * when one text comes from two sources serving could tell apart. `alike` names parts serving fills with one value.
- */
-const segmented = (
+const ampersandWord = (
+  parts: readonly ComposedPart[],
+  entity: JsonObject,
+): ComposedPart[] | undefined => {
+  let changed = false;
+  const spelled = parts.map((part): ComposedPart => {
+    if (!("as" in part) || part.as !== "slug" || part.ampersand !== undefined)
+      return part;
+    const source = ownMember(entity, part.from);
+    if (typeof source === "string" && source.includes("&")) return part;
+    changed = true;
+    return { ...part, ampersand: "and" };
+  });
+  return changed ? spelled : undefined;
+};
+
+const MAX_SEGMENTATIONS = 8;
+
+const segmentations = (
   text: string,
   index: CandidateIndex,
   alike: (left: SourcePart, right: SourcePart) => boolean,
-): ComposedPart[] | undefined => {
-  const parts: ComposedPart[] = [];
+): ComposedPart[][] => {
+  let readings: ComposedPart[][] = [[]];
   let literal = "";
   let shown = false;
   for (let at = 0; at < text.length;) {
     const matches = matchesAt(text, at, index);
-    const match = matches[0];
-    if (match === undefined) {
+    if (matches.length === 0) {
       literal += text[at];
       at += 1;
       continue;
     }
-    if (matches.some((other) => !alike(match.part, other.part)))
-      return undefined;
-    if (literal !== "") parts.push({ text: literal });
+    const choices: SourcePart[] = [];
+    for (const { part } of matches)
+      if (!choices.some((choice) => alike(choice, part))) {
+        choices.push(part);
+        if (readings.length * choices.length > MAX_SEGMENTATIONS) return [];
+      }
+    const lead: ComposedPart[] = literal === "" ? [] : [{ text: literal }];
+    readings = readings.flatMap((parts) =>
+      choices.map((choice) => [...parts, ...lead, choice]),
+    );
     literal = "";
-    parts.push(match.part);
     shown = true;
-    at += match.token.length;
+    at += matches[0]!.token.length;
   }
-  if (literal !== "") parts.push({ text: literal });
-  return shown ? parts : undefined;
+  if (!shown) return [];
+  return literal === ""
+    ? readings
+    : readings.map((parts) => [...parts, { text: literal }]);
 };
 
 const samePart = (left: SourcePart, right: SourcePart): boolean =>
@@ -155,9 +180,11 @@ const samePart = (left: SourcePart, right: SourcePart): boolean =>
   left.as === right.as &&
   (left.as !== "clock" ||
     right.as !== "clock" ||
-    left.pattern === right.pattern);
+    left.pattern === right.pattern) &&
+  (left.as !== "slug" ||
+    right.as !== "slug" ||
+    left.ampersand === right.ampersand);
 
-/** How many entities holding the field and what its parts read spell it as the parts do, or undefined when one holds it otherwise, a non-string value included. */
 const heldSpellings = (
   parts: readonly ComposedPart[],
   field: string,
@@ -174,17 +201,11 @@ const heldSpellings = (
   return agreeing;
 };
 
-/**
- * For a created entity, each string field rebuilt from literal text and the fields other rules write, when it shows
- * at least one and the type's other entities spell it the same way, at least one of them: one call alone cannot show
- * which text is literal.
- */
 export const createdComposer = (
   entity: JsonObject,
   rules: readonly FieldRule[],
   held: readonly JsonObject[],
 ): ((field: string) => FieldRule | undefined) => {
-  // Serving stamps every clock a create writes with the one write clock, so their digits in one zone are one source.
   const zones = new Map(
     rules.flatMap((rule) =>
       rule.rule === "clock"
@@ -208,33 +229,35 @@ export const createdComposer = (
       zones.get(left.from) === zones.get(right.from));
   let index: CandidateIndex | undefined;
   return (field) => {
-    const text = entity[field];
+    const text = ownMember(entity, field);
     if (typeof text !== "string") return undefined;
     index ??= indexed(
       rules.flatMap((rule) =>
         SOURCES.has(rule.rule)
           ? candidatesOf(
               rule.field,
-              entity[rule.field],
-              // A generated value is short and still the call's own, as a template's is.
+              ownMember(entity, rule.field),
               GENERATED.has(rule.rule) ? 1 : COPY_MIN_LENGTH,
             )
           : [],
       ),
     );
-    const parts = segmented(text, index, alike);
-    return parts === undefined ||
-      parts.some((part) => "from" in part && part.from === field) ||
-      !((heldSpellings(parts, field, held) ?? 0) > 0)
-      ? undefined
-      : { field, rule: "composed", parts };
+    const fits = segmentations(text, index, alike).flatMap((parts) => {
+      if (parts.some((part) => "from" in part && part.from === field))
+        return [];
+      const spelled = [parts, ampersandWord(parts, entity)].find(
+        (candidate) =>
+          candidate !== undefined &&
+          (heldSpellings(candidate, field, held) ?? 0) > 0,
+      );
+      return spelled === undefined ? [] : [spelled];
+    });
+    return fits.length === 1
+      ? { field, rule: "composed", parts: fits[0]! }
+      : undefined;
   };
 };
 
-/**
- * An unsent string field an update rebuilt from literal text and fields serving knows, members stored as sent and those
- * the call left as they were: the same parts spell it before the call and on the type's other entities.
- */
 export const composedChange = (
   field: string,
   entity: {
@@ -246,8 +269,8 @@ export const composedChange = (
   },
 ): FieldRule | undefined => {
   const { before, after, sent, idField } = entity;
-  const text = after[field];
-  if (typeof text !== "string" || typeof before[field] !== "string")
+  const text = ownMember(after, field);
+  if (typeof text !== "string" || typeof ownMember(before, field) !== "string")
     return undefined;
   const known = Object.keys(after).filter(
     (other) =>
@@ -260,15 +283,17 @@ export const composedChange = (
     known.flatMap((other) =>
       candidatesOf(
         other,
-        after[other],
+        ownMember(after, other),
         other === idField ? 1 : COPY_MIN_LENGTH,
       ),
     ),
   );
-  const parts = segmented(text, index, samePart);
-  return parts === undefined ||
-    composedValue(parts, before) !== before[field] ||
-    heldSpellings(parts, field, entity.others) === undefined
-    ? undefined
-    : { field, rule: "composed", parts };
+  const fits = segmentations(text, index, samePart).filter(
+    (parts) =>
+      composedValue(parts, before) === ownMember(before, field) &&
+      heldSpellings(parts, field, entity.others) !== undefined,
+  );
+  return fits.length === 1
+    ? { field, rule: "composed", parts: fits[0]! }
+    : undefined;
 };

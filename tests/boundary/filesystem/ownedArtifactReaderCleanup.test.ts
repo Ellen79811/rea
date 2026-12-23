@@ -4,12 +4,16 @@ import { join } from "node:path";
 
 import { expect, it, onTestFinished, vi } from "vitest";
 
-import { ArtifactResourceScope } from "../../../src/artifacts/ArtifactResourceScope.js";
+import { phaseGate } from "../../support/lifecycleHarness.js";
+import { ArtifactResourceScope } from "../../../src/resources/ArtifactResourceScope.js";
+import { BunStandaloneArtifactReader } from "../../../src/artifacts/BunStandaloneArtifactReader.js";
+import { DenoStandaloneArtifactReader } from "../../../src/artifacts/DenoStandaloneArtifactReader.js";
+import { DotnetBundleArtifactReader } from "../../../src/artifacts/DotnetBundleArtifactReader.js";
 import { MachOSliceArtifactReader } from "../../../src/artifacts/MachOSliceArtifactReader.js";
-import { ZipArtifactReader } from "../../../src/artifacts/ZipArtifactReader.js";
 import { ok } from "../../../src/domain/result.js";
-import type { NativeCommandRunner } from "../../../src/native/CommandRunner.js";
+import type { NativeCommandRunner } from "../../../src/providers/NativeCommandRunner.js";
 import { createTestTempDirectory } from "../../fixtures/temporaryDirectory.js";
+import { ZipArtifactReader } from "../../../src/resources/index.js";
 
 const injected = vi.hoisted(() => ({
   opened: undefined as
@@ -19,14 +23,9 @@ const injected = vi.hoisted(() => ({
 
 vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs/promises")>();
-  return {
-    ...actual,
-    open: async (...args: Parameters<typeof actual.open>) => {
-      const handle = await actual.open(...args);
-      injected.opened?.(args[0], handle);
-      return handle;
-    },
-  };
+  const { withObservedOpens } =
+    await import("../../fixtures/descriptorCloseFailure.js");
+  return withObservedOpens(actual, injected);
 });
 
 const runner: NativeCommandRunner = {
@@ -47,12 +46,70 @@ const runner: NativeCommandRunner = {
     }),
 };
 
+it("reports cancellation during .NET reader admission and releases the descriptor", async () => {
+  const root = await createTestTempDirectory("rea-bundle-admission-cancel-");
+  const path = join(root, "source");
+  await writeFile(path, "unread source");
+  const controller = new AbortController();
+  let descriptor: FileHandle | undefined;
+  injected.opened = (openedPath, handle) => {
+    if (openedPath !== path) return;
+    descriptor = handle;
+    controller.abort();
+  };
+  const reader = new DotnetBundleArtifactReader(path);
+  onTestFinished(async () => {
+    injected.opened = undefined;
+    await reader.close();
+  });
+  await expect(
+    reader.entries(controller.signal)[Symbol.asyncIterator]().next(),
+  ).rejects.toMatchObject({ reason: "cancelled" });
+  expect(descriptor?.fd).toBe(-1);
+});
+
 const scenarios = [
+  {
+    reader: "Bun standalone",
+    createReader: (path: string) => new BunStandaloneArtifactReader(path),
+    stage: "admission",
+    failOnStat: 1,
+  },
+  {
+    reader: "Bun standalone",
+    createReader: (path: string) => new BunStandaloneArtifactReader(path),
+    stage: "post-admission-verification",
+    failOnStat: 2,
+  },
+  {
+    reader: "Deno compile",
+    createReader: (path: string) => new DenoStandaloneArtifactReader(path),
+    stage: "admission",
+    failOnStat: 1,
+  },
+  {
+    reader: "Deno compile",
+    createReader: (path: string) => new DenoStandaloneArtifactReader(path),
+    stage: "post-admission-verification",
+    failOnStat: 2,
+  },
   {
     reader: "ZIP",
     createReader: (path: string) => new ZipArtifactReader(path, "zip"),
     stage: "admission",
     failOnStat: 1,
+  },
+  {
+    reader: ".NET bundle",
+    createReader: (path: string) => new DotnetBundleArtifactReader(path),
+    stage: "admission",
+    failOnStat: 1,
+  },
+  {
+    reader: ".NET bundle",
+    createReader: (path: string) => new DotnetBundleArtifactReader(path),
+    stage: "post-admission-verification",
+    failOnStat: 2,
   },
   {
     reader: "Mach-O slice",
@@ -117,18 +174,12 @@ it.each(scenarios)(
       vi.restoreAllMocks();
     });
 
-    const primary = await (async () => {
-      try {
-        for await (const _entry of reader.entries()) {
-          // Admission or its first fresh verification fails before any entry.
-        }
-      } catch (cause: unknown) {
-        return cause;
-      }
-      throw new Error("Expected reader initialization to fail");
-    })();
-    expect(primary).toBeInstanceOf(Error);
-    expect(causeChainContains(primary, statFailure)).toBe(true);
+    await expect(
+      reader.entries()[Symbol.asyncIterator]().next(),
+    ).rejects.toSatisfy(
+      (cause: unknown) =>
+        cause instanceof Error && causeChainContains(cause, statFailure),
+    );
 
     const release = await scope.release(owner);
     expect(release).toMatchObject({
@@ -146,8 +197,6 @@ it.each(scenarios)(
       cleanup: { reason: closeFailure.message, resources: [path] },
       cleanupLeases: [release.lease],
     });
-    // Native close invalidated the fd before rejecting. Retrying the same owner
-    // must remain failed without another syscall or a false successful release.
     expect(closeAttempts).toBe(1);
   },
 );
@@ -160,3 +209,54 @@ const causeChainContains = (cause: unknown, expected: unknown): boolean => {
   }
   return false;
 };
+
+it("joins late .NET descriptor admission before reporting reader shutdown", async () => {
+  const root = await createTestTempDirectory("rea-dotnet-late-admission-");
+  const path = join(root, "source");
+  await writeFile(path, "unread source");
+  const netDescriptorAdmission = phaseGate();
+  let descriptor: FileHandle | undefined;
+  injected.opened = (openedPath, handle) => {
+    if (openedPath !== path || descriptor !== undefined) return;
+    descriptor = handle;
+    const stat = handle.stat.bind(handle);
+    let held = false;
+    vi.spyOn(handle, "stat").mockImplementation(async (...args) => {
+      if (!held) {
+        held = true;
+        await netDescriptorAdmission.hold();
+      }
+      return stat(...args);
+    });
+  };
+  const reader = new DotnetBundleArtifactReader(path);
+  const launched: Promise<unknown>[] = [];
+  try {
+    const inspection = reader.entries()[Symbol.asyncIterator]().next();
+    launched.push(inspection);
+    await netDescriptorAdmission.reached(
+      inspection,
+      ".NET descriptor admission",
+    );
+    let closed = false;
+    const closing = reader.close().then(() => {
+      closed = true;
+    });
+    launched.push(closing);
+    await Promise.resolve();
+    expect(closed).toBe(false);
+    netDescriptorAdmission.release();
+    await Promise.allSettled(launched);
+    expect(closed).toBe(true);
+    expect(descriptor?.fd).toBe(-1);
+  } finally {
+    netDescriptorAdmission.release();
+    await Promise.allSettled(launched);
+    try {
+      await reader.close();
+    } finally {
+      injected.opened = undefined;
+      vi.restoreAllMocks();
+    }
+  }
+});
